@@ -1223,9 +1223,6 @@ export function BookScanTool() {
                   >
                     Check only
                   </p>
-                  <p className="text-sm" style={{ color: 'var(--color-ink)' }}>
-                    For a book that is already finished, for example scanned with vFlat. The book is not changed.
-                  </p>
                   <ul className="text-xs flex flex-col gap-1" style={{ color: 'var(--color-ink-subtle)', paddingLeft: '1rem', listStyle: 'disc' }}>
                     <li>Missing and duplicate pages, from the printed page numbers (read from the book&apos;s own OCR text; pages without it are read with OCR)</li>
                     <li>Pages that are partly blurry</li>
