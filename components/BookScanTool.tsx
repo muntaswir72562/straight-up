@@ -12,6 +12,7 @@ import { normalizeRotation } from '@/lib/pdf/rotate';
 import { clearThumbnailCache } from '@/lib/pdf/thumbnail';
 import { loadForExtraction, clearExtraction } from '@/lib/pdf/extractThumb';
 import { runFullfixPipeline } from '@/lib/fullfixPipeline';
+import { buildAuditText, saveTextFile, type AuditData } from '@/lib/auditText';
 
 import { BookNameInput } from './BookNameInput';
 import { SlotGrid } from './SlotGrid';
@@ -22,7 +23,9 @@ import { ResultPanel } from './ResultPanel';
 import { PageViewModal } from './PageViewModal';
 import { FullscreenViewer } from './FullscreenViewer';
 
-type ToolMode = 'merge' | 'fullfix' | 'replace';
+// check: Check Book, a finished book (e.g. from vFlat) is checked for missing,
+// duplicate and blurry pages, not changed (Full Book Fix with only the check)
+type ToolMode = 'merge' | 'fullfix' | 'check' | 'replace';
 
 interface FixQueueEntry {
   id: string;
@@ -70,6 +73,8 @@ export function BookScanTool() {
   const [fullfixOcr, setFullfixOcr] = useState(false);
   const [fullfixAudit, setFullfixAudit] = useState(true);
   const [fullfixBookSize, setFullfixBookSize] = useState(true);
+  // Check Book, several books: how many had problems (their reports were saved)
+  const [checkIssueBooks, setCheckIssueBooks] = useState(0);
 
   // --- Replace mode state ---
   const [replaceFile, setReplaceFile] = useState<File | null>(null);
@@ -112,7 +117,7 @@ export function BookScanTool() {
 
   const canStartFix =
     fixHasValidFiles &&
-    (fullfixStraighten || fullfixClean || fullfixDewarp || fullfixV2 || fullfixOcr) &&
+    (mode === 'check' || fullfixStraighten || fullfixClean || fullfixDewarp || fullfixV2 || fullfixOcr) &&
     status === 'idle';
 
   const isDefaultOrder = pageOrder.length > 0 && pageOrder.every((pn, i) => pn === i + 1);
@@ -124,7 +129,7 @@ export function BookScanTool() {
     status === 'idle';
 
   const canStart =
-    mode === 'fullfix' ? canStartFix :
+    mode === 'fullfix' || mode === 'check' ? canStartFix :
     mode === 'replace' ? canStartReplace :
     canStartSlots;
 
@@ -136,7 +141,7 @@ export function BookScanTool() {
       if (newMode !== 'merge') {
         setSlots(createSlots(SLOTS_DEFAULT, 1));
       }
-      if (newMode !== 'fullfix') {
+      if (newMode !== 'fullfix' && newMode !== 'check') {
         setFixFile(null);
         setFixPageCount(null);
         setFixError(null);
@@ -668,56 +673,19 @@ export function BookScanTool() {
   }, [replacePdf]);
 
   // --- Auto-download audit TXT for multi-book when issues found ---
-  const downloadAuditTxt = useCallback(async (auditUrl: string, bookFilename: string) => {
+  const downloadAuditTxt = useCallback(async (auditUrl: string, bookFilename: string): Promise<boolean> => {
     try {
       const res = await fetch(auditUrl);
-      if (!res.ok) return;
-      const data = await res.json() as {
-        summary: string;
-        issues: { type: string; confidence: string; message: string }[];
-        pages: { scan: number; printed: string | null; kind: string; source: string; blank: boolean }[];
-      };
-      if (!data.issues || data.issues.length === 0) return;
+      if (!res.ok) return false;
+      const data = await res.json() as AuditData;
+      if (!data.issues || data.issues.length === 0) return false;
 
-      // Build readable TXT
-      const lines: string[] = [];
       const name = bookFilename.replace(/\.pdf$/i, '');
-      lines.push(`Page Audit Report: ${bookFilename}`);
-      lines.push('='.repeat(40));
-      lines.push('');
-      lines.push(`Summary: ${data.summary}`);
-      lines.push('');
-      lines.push(`Issues (${data.issues.length}):`);
-      for (const issue of data.issues) {
-        const tag = issue.confidence === 'high' ? 'HIGH' : 'LOW';
-        const prefix = issue.type === 'info' ? 'INFO' : tag;
-        lines.push(`  [${prefix}] ${issue.message}`);
-      }
-
-      if (data.pages && data.pages.length > 0) {
-        lines.push('');
-        lines.push('Page mapping:');
-        for (const p of data.pages) {
-          const printed = p.printed ?? '(unnumbered)';
-          const flags: string[] = [];
-          if (p.blank) flags.push('blank');
-          if (p.source === 'infer') flags.push('inferred');
-          const suffix = flags.length > 0 ? `  [${flags.join(', ')}]` : '';
-          lines.push(`  Scan ${String(p.scan).padStart(4)} → ${printed}${suffix}`);
-        }
-      }
-
-      lines.push('');
-      const blob = new Blob([lines.join('\n')], { type: 'text/plain; charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `${name}_audit.txt`;
-      document.body.appendChild(link);
-      link.click();
-      setTimeout(() => { document.body.removeChild(link); URL.revokeObjectURL(url); }, 300);
+      saveTextFile(buildAuditText(bookFilename, data), `${name}_audit.txt`);
+      return true;
     } catch {
       // Non-critical — don't block the pipeline
+      return false;
     }
   }, []);
 
@@ -773,7 +741,9 @@ export function BookScanTool() {
         const name = replaceFile!.name.replace(/\.pdf$/i, '');
         result = await runReplacePipeline(replaceFile!, replacements, deletions, insertions, pageOrder, rotations, name, progressCb, cancelRef.current);
       } else {
-        // Full Book Fix: process queue sequentially
+        // Full Book Fix / Check Book: process queue sequentially
+        const checkOnly = mode === 'check';
+        let issueBooks = 0;
         const queue = fixFiles.length > 0
           ? fixFiles.filter((f) => !f.error && f.pageCount !== null)
           : fixFile ? [{ id: 'single', file: fixFile, pageCount: fixPageCount, error: null, isValidating: false, status: 'pending' as const }] : [];
@@ -791,7 +761,9 @@ export function BookScanTool() {
           const name = entry.file.name.replace(/\.pdf$/i, '');
           result = await runFullfixPipeline(
             entry.file, name,
-            { straighten: fullfixStraighten, clean: fullfixClean, dewarp: fullfixDewarp, v2: fullfixV2, skipClean: fullfixSkipClean.trim() || undefined, ocr: fullfixOcr, skipStraighten: fullfixSkipStraighten.trim() || undefined, skipDewarp: fullfixSkipDewarp.trim() || undefined, audit: fullfixAudit, bookSize: fullfixBookSize },
+            checkOnly
+              ? { straighten: false, clean: false, dewarp: false, v2: false, ocr: false, audit: true, bookSize: false, checkOnly: true }
+              : { straighten: fullfixStraighten, clean: fullfixClean, dewarp: fullfixDewarp, v2: fullfixV2, skipClean: fullfixSkipClean.trim() || undefined, ocr: fullfixOcr, skipStraighten: fullfixSkipStraighten.trim() || undefined, skipDewarp: fullfixSkipDewarp.trim() || undefined, audit: fullfixAudit, bookSize: fullfixBookSize },
             progressCb, cancelRef.current
           );
           setFixFiles((prev) =>
@@ -799,11 +771,12 @@ export function BookScanTool() {
           );
 
           // Multi-book: auto-download audit TXT if discrepancies found
-          if (fullfixAudit && queue.length > 1 && result?.downloadUrl) {
+          if ((checkOnly || fullfixAudit) && queue.length > 1 && result?.downloadUrl) {
             const auditUrl = `${result.downloadUrl}&type=audit`;
-            await downloadAuditTxt(auditUrl, entry.file.name);
+            if (await downloadAuditTxt(auditUrl, entry.file.name)) issueBooks++;
           }
         }
+        setCheckIssueBooks(issueBooks);
         setFixQueueLabel('');
       }
 
@@ -853,6 +826,7 @@ export function BookScanTool() {
     setFixIsValidating(false);
     setFixFiles([]);
     setFixQueueLabel('');
+    setCheckIssueBooks(0);
     if (replacePdf) replacePdf.destroy();
     setReplacePdf(null);
     setReplaceFile(null);
@@ -876,7 +850,9 @@ export function BookScanTool() {
       ? 'Merge your scanned book pages into one PDF'
       : mode === 'replace'
         ? 'Replace specific pages in an existing PDF'
-        : 'Straighten, clean, and dewarp your scanned book PDF';
+        : mode === 'check'
+          ? 'Check a finished book for missing, duplicate and blurry pages'
+          : 'Straighten, clean, and dewarp your scanned book PDF';
 
   // --- Start button hint ---
   let startHint = '';
@@ -900,7 +876,7 @@ export function BookScanTool() {
         startHint = 'Replace, delete, insert, or rotate pages to get started.';
       }
     } else {
-      if (!fullfixStraighten && !fullfixClean && !fullfixDewarp && !fullfixV2 && !fullfixOcr) {
+      if (mode !== 'check' && !fullfixStraighten && !fullfixClean && !fullfixDewarp && !fullfixV2 && !fullfixOcr) {
         startHint = 'Select at least one option above.';
       } else if (fixFiles.length === 0 && fixFile === null) {
         startHint = 'Add one or more PDF files to start.';
@@ -951,6 +927,7 @@ export function BookScanTool() {
           {([
             { key: 'merge' as ToolMode, label: 'Merge' },
             { key: 'fullfix' as ToolMode, label: 'Full Book Fix' },
+            { key: 'check' as ToolMode, label: 'Check Book' },
             { key: 'replace' as ToolMode, label: 'Replace Pages' },
           ]).map((tab) => (
             <button
@@ -1230,7 +1207,31 @@ export function BookScanTool() {
                 </div>
               )}
 
-              {/* Fix options */}
+              {/* Fix options (Check Book: what the check does) */}
+              {mode === 'check' ? (
+                <div
+                  className="mt-5 p-4 flex flex-col gap-2"
+                  style={{
+                    background: 'var(--color-surface-card)',
+                    border: '1px solid var(--color-border)',
+                    borderRadius: 'var(--radius-lg)',
+                  }}
+                >
+                  <p
+                    className="text-xs font-semibold uppercase tracking-wider"
+                    style={{ color: 'var(--color-ink-muted)' }}
+                  >
+                    Check only
+                  </p>
+                  <p className="text-sm" style={{ color: 'var(--color-ink)' }}>
+                    For a book that is already finished, for example scanned with vFlat. The book is not changed.
+                  </p>
+                  <ul className="text-xs flex flex-col gap-1" style={{ color: 'var(--color-ink-subtle)', paddingLeft: '1rem', listStyle: 'disc' }}>
+                    <li>Missing and duplicate pages, from the printed page numbers (read from the book&apos;s own OCR text; pages without it are read with OCR)</li>
+                    <li>Pages that are partly blurry</li>
+                  </ul>
+                </div>
+              ) : (
               <div
                 className="mt-5 p-4 flex flex-col gap-3"
                 style={{
@@ -1433,6 +1434,7 @@ export function BookScanTool() {
               </div>
             </label>
               </div>
+              )}
 
               {/* Start button inside left column */}
               {status === 'idle' && (
@@ -1463,7 +1465,7 @@ export function BookScanTool() {
                       }
                     }}
                   >
-                    Start
+                    {mode === 'check' ? 'Check' : 'Start'}
                   </button>
                   {startHint && (
                     <p className="mt-2 text-xs" style={{ color: 'var(--color-ink-subtle)' }}>
@@ -1608,10 +1610,14 @@ export function BookScanTool() {
                       </div>
                       <div className="text-center">
                         <p className="text-base font-semibold" style={{ color: 'var(--color-ink)' }}>
-                          All books processed
+                          {mode === 'check' ? 'All books checked' : 'All books processed'}
                         </p>
                         <p className="mt-1 text-sm" style={{ color: 'var(--color-ink-muted)' }}>
-                          {fixFiles.filter((f) => f.status === 'done').length} books downloaded
+                          {mode === 'check'
+                            ? (checkIssueBooks === 0
+                              ? `${fixFiles.filter((f) => f.status === 'done').length} books checked, no problems found`
+                              : `${checkIssueBooks} of ${fixFiles.filter((f) => f.status === 'done').length} books have problems: their reports were downloaded`)
+                            : `${fixFiles.filter((f) => f.status === 'done').length} books downloaded`}
                         </p>
                       </div>
                       <button
@@ -1635,8 +1641,9 @@ export function BookScanTool() {
                       totalPages={resultTotalPages}
                       downloadUrl={downloadUrl}
                       angles={resultAngles}
-                      ocrEnabled={fullfixOcr}
-                      auditEnabled={fullfixAudit}
+                      ocrEnabled={mode === 'check' ? false : fullfixOcr}
+                      auditEnabled={mode === 'check' ? true : fullfixAudit}
+                      checkOnly={mode === 'check'}
                       onStartOver={handleStartOver}
                     />
                   ) : (
@@ -1699,7 +1706,7 @@ export function BookScanTool() {
       )}
 
       {/* Start button for non-fullfix modes */}
-      {mode !== 'fullfix' && status === 'idle' && !showStickyDownload && (
+      {mode !== 'fullfix' && mode !== 'check' && status === 'idle' && !showStickyDownload && (
         <section className="flex flex-col items-center mb-8">
           <button
             type="button"
@@ -1739,7 +1746,7 @@ export function BookScanTool() {
       )}
 
       {/* Progress panel for non-fullfix modes */}
-      {mode !== 'fullfix' && status === 'processing' && (
+      {mode !== 'fullfix' && mode !== 'check' && status === 'processing' && (
         <section className="mb-8">
           <ProgressPanel
             phase={progressPhase}
@@ -1751,7 +1758,7 @@ export function BookScanTool() {
       )}
 
       {/* Result panel for non-fullfix modes */}
-      {mode !== 'fullfix' && status === 'done' && (
+      {mode !== 'fullfix' && mode !== 'check' && status === 'done' && (
         <section className="mb-8">
           {downloadUrl ? (
             <ResultPanel
@@ -1785,7 +1792,7 @@ export function BookScanTool() {
       )}
 
       {/* Error state for non-fullfix modes */}
-      {mode !== 'fullfix' && status === 'error' && (
+      {mode !== 'fullfix' && mode !== 'check' && status === 'error' && (
         <section className="flex justify-center mb-8">
           <div
             className="w-full mx-auto p-6 flex flex-col items-center gap-4"

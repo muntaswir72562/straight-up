@@ -10,7 +10,7 @@ Entry point:
     audit_book(output_pdf, tmp_dir, ocr_json_path=None) -> dict
 
 CLI:
-    python page_audit.py <pdf> [ocr_results.json]
+    python page_audit.py <pdf> [ocr_results.json] [--text-layer]
 """
 
 import json
@@ -51,6 +51,8 @@ CONTEXT_PAGES = 3            # pages on each side to confirm a finding
 MAX_PAGE_VALUE = 3000        # reject page numbers above this
 ALONE_GAP = 3.0              # a number with no word within this many of its own heights on its line stands alone
 SPARSE_MIN_CONF = 60         # short files: OCR confidence a reading needs to be trusted
+TEXT_LAYER_CONF = 90         # confidence given to words of the PDF's own text layer
+TEXT_LAYER_MIN_WORDS = 5     # a page with fewer text-layer words is read with OCR instead
 
 # Blur detection
 BLUR_DPI = 200               # render DPI for blur analysis (about the photos' own resolution)
@@ -1250,6 +1252,75 @@ def _ocr_bands_worker(args):
         return (page_idx, [], 0, 0)
 
 
+def _ocr_bands_pages(pdf_path: str, pages: list[int], total: int) -> dict:
+    """OCR the top and bottom bands of the given pages (0-based), in worker
+    processes. Returns {page_idx: (words, w, h)}; a failure leaves pages out."""
+    results = {}
+    if not pages:
+        return results
+    try:
+        ctx = multiprocessing.get_context('spawn')
+        n_workers = min(max(2, min(os.cpu_count() or 2, 4)), len(pages))
+        pool = ctx.Pool(n_workers)
+        tasks = [(pdf_path, i, total) for i in pages]
+        for page_idx, words, w, h in pool.imap_unordered(_ocr_bands_worker, tasks):
+            results[page_idx] = (words, w, h)
+        pool.close()
+        pool.join()
+    except Exception as exc:
+        print(f"[audit] Band OCR failed: {exc}", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
+    return results
+
+
+def read_text_layer(pdf_path: str, total: int, dpi: int = OCR_DPI) -> list:
+    """Words of the PDF's own text layer (a book scanned with an app that
+    already ran OCR, such as vFlat), per page, in the same form as OCR words:
+    {text, conf, bbox=[x, y, w, h]} in pixels at `dpi`, upright as the page
+    is shown. Returns one (words, w, h, text) per page, or None for a page
+    with (almost) no text: it is read with OCR instead.
+
+    Some PDFs hold every word twice (two text layers, one over the other):
+    a word with the same text on top of another is kept once, or a page
+    number would not stand alone on its line."""
+    out = []
+    doc = fitz.open(pdf_path)
+    try:
+        for i in range(total):
+            page = doc[i]
+            scale = dpi / 72.0
+            w = int(round(page.rect.width * scale))
+            h = int(round(page.rect.height * scale))
+            mat = page.rotation_matrix
+            words = []
+            seen: dict[str, list] = {}
+            for x0, y0, x1, y1, text, *_ in page.get_text('words'):
+                text = text.strip()
+                if not text:
+                    continue
+                r = fitz.Rect(x0, y0, x1, y1) * mat
+                r.normalize()
+                box = [r.x0 * scale, r.y0 * scale, r.width * scale, r.height * scale]
+                dup = False
+                for o in seen.get(text, []):
+                    ix = min(box[0] + box[2], o[0] + o[2]) - max(box[0], o[0])
+                    iy = min(box[1] + box[3], o[1] + o[3]) - max(box[1], o[1])
+                    if ix > 0 and iy > 0 and ix * iy >= 0.5 * min(box[2] * box[3], o[2] * o[3]):
+                        dup = True
+                        break
+                if dup:
+                    continue
+                seen.setdefault(text, []).append(box)
+                words.append({'text': text, 'conf': TEXT_LAYER_CONF, 'bbox': box})
+            if len(words) < TEXT_LAYER_MIN_WORDS:
+                out.append(None)
+            else:
+                out.append((words, w, h, ' '.join(x['text'] for x in words)))
+    finally:
+        doc.close()
+    return out
+
+
 # ── Thumbnail rendering ─────────────────────────────────────────────
 
 def render_thumbnails(pdf_path: str, total: int) -> list[np.ndarray]:
@@ -1271,7 +1342,7 @@ def render_thumbnails(pdf_path: str, total: int) -> list[np.ndarray]:
 
 def detect_substitutes(runs: list[dict], all_pages: list[dict],
                        page_texts: list[str] | None,
-                       thumbnails: list) -> list[dict]:
+                       thumbnails: list, layout: dict | None = None) -> list[dict]:
     """A page photographed in the wrong place: where page E should be, the
     scan shows page V instead, and V is also in its own place further on
     (page 1147 missing, its scan is a second copy of page 1179). The page
@@ -1280,7 +1351,22 @@ def detect_substitutes(runs: list[dict], all_pages: list[dict],
     the content: the two scans look alike (thumbnail correlation >= 0.5;
     a misread page number next to an unrelated page scored at most 0.39)
     or share their text (when OCR text is available).
-    Reports both: E missing, and V duplicated."""
+    Reports both: E missing, and V duplicated.
+
+    The out-of-place number must be a real page number: standing alone on
+    its line, or where the book prints its page numbers (the learned slot,
+    when `layout` is given). A page with no printed number (the first page
+    of a chapter) gets any number found on it instead, such as "l'article 34"
+    or "52 ans" ending its last line; such a reading next to a page of the
+    same layout was reported as a second copy of page 34 / 52."""
+    def printed_number(p, scan_idx):
+        if p.get('alone'):
+            return True
+        if not layout or layout.get('fallback'):
+            return False
+        win = layout.get('odd' if (scan_idx + 1) % 2 == 1 else 'even')
+        return win is not None and p.get('slot') == win[0]
+
     issues = []
     for run in runs:
         sm = run.get('smoothed') or []
@@ -1300,6 +1386,8 @@ def detect_substitutes(runs: list[dict], all_pages: list[dict],
                 continue
             expected = k + o
             if expected in present:
+                continue
+            if not printed_number(p, base + k):
                 continue
             a, b = base + k, base + j
             same = False
@@ -1338,7 +1426,8 @@ def detect_substitutes(runs: list[dict], all_pages: list[dict],
 
 def audit_book(output_pdf: str, tmp_dir: str,
                ocr_json_path: str | None = None,
-               source_pdf: str | None = None) -> dict:
+               source_pdf: str | None = None,
+               text_layer: bool = False) -> dict:
     """
     Run page-number audit on a processed book.
 
@@ -1349,6 +1438,9 @@ def audit_book(output_pdf: str, tmp_dir: str,
         source_pdf: the uploaded PDF (the photos). Blur is judged on the
             photos: cleaning sharpens soft text and hides blur. Defaults to
             output_pdf (check-only jobs, where they are the same file).
+        text_layer: read page numbers from the PDF's own text layer (a book
+            that already has OCR, e.g. from vFlat) when there is no
+            ocr_results.json; pages without text are read with OCR.
 
     Returns:
         The audit report dict (also written to tmp_dir/page_audit.json).
@@ -1403,33 +1495,45 @@ def audit_book(output_pdf: str, tmp_dir: str,
             page_texts.append(' '.join(body_text_parts))
             cands = extract_candidates(all_words, pw, ph)
             candidates_per_page.append(cands)
+    elif text_layer:
+        # The PDF's own text (OCR done by the scanning app); OCR only the
+        # pages that have none
+        # The scanning app's OCR often leaves out the page number (a small
+        # number alone at the bottom): a page whose text layer has no clearly
+        # read stand-alone number has its bands read with OCR as well, and
+        # the OCR reading is used when it has one.
+        # Roman numbers count only from OCR: the text layer has no confidence,
+        # and garbled text ("ii", "vi") would pass as a page number.
+        layer = read_text_layer(output_pdf, total)
+
+        def _layer_clear(pg):
+            return any(c.get('alone') and c['kind'] == 'arabic'
+                       for c in extract_candidates(pg[0], pg[1], pg[2]))
+
+        reread = [i for i, pg in enumerate(layer) if pg is None or not _layer_clear(pg)]
+        print(f"[audit] Text layer on {sum(pg is not None for pg in layer)} of {total} "
+              f"pages; band OCR on {len(reread)} without a clear page number",
+              file=sys.stderr)
+        results = _ocr_bands_pages(output_pdf, reread, total)
+        page_texts = []
+        for i, pg in enumerate(layer):
+            words, w, h, text = pg if pg is not None else ([], 0, 0, '')
+            if i in results:
+                ow, oh_w, oh_h = results[i]
+                if pg is None or _has_clear_number(ow, oh_w, oh_h):
+                    words, w, h = ow, oh_w, oh_h
+            page_dims.append((w, h))
+            candidates_per_page.append(extract_candidates(words, w, h))
+            page_texts.append(text)
     else:
         # OCR the bands ourselves
         print(f"[audit] No OCR data, running band OCR on {total} pages",
               file=sys.stderr)
-        try:
-            ctx = multiprocessing.get_context('spawn')
-            n_workers = max(2, min(os.cpu_count() or 2, 4))
-            pool = ctx.Pool(n_workers)
-            tasks = [(output_pdf, i, total) for i in range(total)]
-
-            results = {}
-            for page_idx, words, w, h in pool.imap_unordered(_ocr_bands_worker, tasks):
-                results[page_idx] = (words, w, h)
-            pool.close()
-            pool.join()
-
-            for i in range(total):
-                words, w, h = results.get(i, ([], 0, 0))
-                page_dims.append((w, h))
-                cands = extract_candidates(words, w, h)
-                candidates_per_page.append(cands)
-        except Exception as exc:
-            print(f"[audit] Band OCR failed: {exc}", file=sys.stderr)
-            traceback.print_exc(file=sys.stderr)
-            for i in range(total):
-                candidates_per_page.append([])
-                page_dims.append((0, 0))
+        results = _ocr_bands_pages(output_pdf, list(range(total)), total)
+        for i in range(total):
+            words, w, h = results.get(i, ([], 0, 0))
+            page_dims.append((w, h))
+            candidates_per_page.append(extract_candidates(words, w, h))
 
     # ── Step B: learn layout ──────────────────────────────────────
     layout = learn_layout(candidates_per_page)
@@ -1463,7 +1567,7 @@ def audit_book(output_pdf: str, tmp_dir: str,
     # ── Step E: content checks for duplicates ─────────────────────
     all_issues = check_duplicates(all_issues, all_pages, page_texts, thumbnails)
     try:
-        all_issues += detect_substitutes(runs, all_pages, page_texts, thumbnails)
+        all_issues += detect_substitutes(runs, all_pages, page_texts, thumbnails, layout)
     except Exception as e:
         print(f"[audit] Wrong-page check failed: {e}", file=sys.stderr)
     all_issues = _merge_duplicates(all_issues)
@@ -1522,9 +1626,11 @@ def audit_book(output_pdf: str, tmp_dir: str,
         # only numbers that fit the run's sequence (a misread year or footnote
         # number must not stretch the range)
         sm = run.get('smoothed') or []
+        # (a page number is at least 1: unnumbered front pages before page 1
+        # are given 0, -1, ... by the sequence and must not show as "-5-198")
         values = [p['value'] for j, p in enumerate(run_pages_slice)
                   if p.get('value') is not None and j < len(sm) and sm[j] is not None
-                  and p['value'] - j == sm[j]]
+                  and p['value'] - j == sm[j] and p['value'] >= 1]
         if values:
             lo, hi = min(values), max(values)
             if run['kind'] == 'roman':
@@ -1676,13 +1782,15 @@ def _cli_report(report: dict) -> None:
 
 
 if __name__ == '__main__':
-    if len(sys.argv) < 2:
-        print("Usage: python page_audit.py <pdf> [ocr_results.json]",
+    args = [a for a in sys.argv[1:] if a != '--text-layer']
+    use_text_layer = '--text-layer' in sys.argv[1:]
+    if not args:
+        print("Usage: python page_audit.py <pdf> [ocr_results.json] [--text-layer]",
               file=sys.stderr)
         sys.exit(1)
 
-    pdf_path = sys.argv[1]
-    ocr_path = sys.argv[2] if len(sys.argv) > 2 else None
+    pdf_path = args[0]
+    ocr_path = args[1] if len(args) > 1 else None
 
     if not os.path.isfile(pdf_path):
         print(f"Error: {pdf_path} not found", file=sys.stderr)
@@ -1691,7 +1799,7 @@ if __name__ == '__main__':
     tmp = os.path.dirname(os.path.abspath(pdf_path))
 
     try:
-        report = audit_book(pdf_path, tmp, ocr_path)
+        report = audit_book(pdf_path, tmp, ocr_path, text_layer=use_text_layer)
         _cli_report(report)
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)

@@ -12,11 +12,13 @@ const CHUNK_SIZE = 100 * 1024 * 1024;
  * 3. Starts processing on the server
  * 4. Polls /api/fullfix?id=… for page-by-page progress
  * 5. Downloads the result from /api/fullfix/download?id=…
+ *    (not for Check Book, options.checkOnly: the book is only checked; the
+ *    page check report is read from …&type=audit)
  */
 export async function runFullfixPipeline(
   file: File,
   bookName: string,
-  options: { straighten: boolean; clean: boolean; dewarp: boolean; v2: boolean; skipClean?: string; ocr?: boolean; skipStraighten?: string; skipDewarp?: string; audit?: boolean; bookSize?: boolean },
+  options: { straighten: boolean; clean: boolean; dewarp: boolean; v2: boolean; skipClean?: string; ocr?: boolean; skipStraighten?: string; skipDewarp?: string; audit?: boolean; bookSize?: boolean; checkOnly?: boolean },
   onProgress: (progress: PipelineProgress) => void,
   cancelRef: { cancelled: boolean }
 ): Promise<PipelineResult> {
@@ -143,6 +145,11 @@ export async function runFullfixPipeline(
 
   const safeName = sanitizeBookName(bookName);
   const downloadUrl = `/api/fullfix/download?id=${jobId}&name=${encodeURIComponent(safeName)}`;
+
+  if (options.checkOnly) {
+    // Check Book: no PDF is made
+    return { blob: new Blob(), filename: `${safeName}.pdf`, totalPages, angles: [], downloadUrl };
+  }
 
   const link = document.createElement('a');
   link.href = downloadUrl;

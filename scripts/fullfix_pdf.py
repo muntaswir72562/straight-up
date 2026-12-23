@@ -998,12 +998,35 @@ if __name__ == '__main__':
 
     has_processing = straighten or clean or dewarp or v2
 
-    if not has_processing and not ocr:
+    if not has_processing and not ocr and not do_audit:
         print("[fullfix] Nothing to do \u2014 all options disabled", file=sys.stderr)
         sys.exit(1)
 
     tmp_dir = os.path.dirname(os.path.abspath(out))
     cancel_path = os.path.join(tmp_dir, '_cancel')
+
+    # ── Check only (Check Book): a finished book, e.g. scanned with vFlat,
+    # which already has its OCR text. Nothing is changed and no PDF is
+    # written: its pages are checked for missing, duplicate and blurry
+    # pages, page numbers read from its own text layer.
+    if not has_processing and not ocr:
+        try:
+            doc = fitz.open(inp)
+            total = len(doc)
+            doc.close()
+            write_progress(prog, 'checking', 0, total)
+            from page_audit import audit_book
+            rep = audit_book(inp, tmp_dir, None, source_pdf=inp, text_layer=True)
+            print(f"[audit] {rep['summary']}; {len(rep['issues'])} issue(s)",
+                  file=sys.stderr)
+            write_progress(prog, 'done', total, total)
+        except Exception as e:
+            print(f"[fullfix] Check failed: {e}", file=sys.stderr)
+            traceback.print_exc(file=sys.stderr)
+            with open(prog, 'w') as f:
+                json.dump({'phase': 'error', 'error': str(e), 'current': 0, 'total': 0}, f)
+            sys.exit(1)
+        sys.exit(0)
 
     # Create gray_dir for sharing pre-processed images between fix and OCR
     gray_dir = None

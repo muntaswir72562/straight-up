@@ -100,7 +100,9 @@ function extractMetadata(formData: FormData): JobMetadata {
 }
 
 function validateOptions(meta: JobMetadata): boolean {
-  return meta.straighten === '1' || meta.clean === '1' || meta.dewarp === '1' || meta.v2 === '1' || meta.ocr === '1';
+  // audit alone = check only (Check Book): the book is checked, not changed
+  return meta.straighten === '1' || meta.clean === '1' || meta.dewarp === '1' || meta.v2 === '1' || meta.ocr === '1'
+    || meta.audit === '1';
 }
 
 // --- Action: create job (no file yet) ---

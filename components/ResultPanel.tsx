@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import type { PageAngleInfo } from '@/lib/pipeline';
+import { buildAuditText, saveTextFile } from '@/lib/auditText';
 
 interface AuditIssue {
   type: 'missing' | 'duplicate' | 'info';
@@ -26,10 +27,12 @@ interface ResultPanelProps {
   angles: PageAngleInfo[];
   ocrEnabled?: boolean;
   auditEnabled?: boolean;
+  /** Check Book: the book was only checked, there is no PDF to download */
+  checkOnly?: boolean;
   onStartOver: () => void;
 }
 
-export function ResultPanel({ filename, totalPages, downloadUrl, angles, ocrEnabled, auditEnabled = true, onStartOver }: ResultPanelProps) {
+export function ResultPanel({ filename, totalPages, downloadUrl, angles, ocrEnabled, auditEnabled = true, checkOnly = false, onStartOver }: ResultPanelProps) {
   const [showAngles, setShowAngles] = useState(false);
   const [audit, setAudit] = useState<AuditReport | null>(null);
 
@@ -55,6 +58,12 @@ export function ResultPanel({ filename, totalPages, downloadUrl, angles, ocrEnab
 
   const hasIssues = audit && audit.issues.length > 0;
   const noIssues = audit && audit.issues.length === 0;
+  const warn = checkOnly && hasIssues;
+
+  const saveReport = () => {
+    if (!audit) return;
+    saveTextFile(buildAuditText(filename, audit), filename.replace(/\.pdf$/i, '') + '_audit.txt');
+  };
 
   return (
     <div
@@ -75,10 +84,18 @@ export function ResultPanel({ filename, totalPages, downloadUrl, angles, ocrEnab
         <div
           className="flex items-center justify-center w-14 h-14"
           style={{
-            background: 'oklch(92% 0.06 155)',
+            background: warn ? 'oklch(93% 0.06 75)' : 'oklch(92% 0.06 155)',
             borderRadius: '50%',
           }}
         >
+          {warn ? (
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none"
+              stroke="oklch(65% 0.18 55)" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+              <line x1="12" y1="9" x2="12" y2="13"/>
+              <line x1="12" y1="17" x2="12.01" y2="17"/>
+            </svg>
+          ) : (
           <svg
             width="28"
             height="28"
@@ -92,9 +109,22 @@ export function ResultPanel({ filename, totalPages, downloadUrl, angles, ocrEnab
           >
             <polyline points="20 6 9 17 4 12" />
           </svg>
+          )}
         </div>
 
         {/* Summary */}
+        {checkOnly ? (
+        <div className="text-center">
+          <p className="text-base font-semibold" style={{ color: 'var(--color-ink)' }}>
+            {!audit ? 'Check finished'
+              : hasIssues ? `${audit.issues.length} ${audit.issues.length === 1 ? 'problem' : 'problems'} found`
+                : 'No problems found'}
+          </p>
+          <p className="mt-1 text-sm" style={{ color: 'var(--color-ink-muted)' }}>
+            {totalPages} {totalPages === 1 ? 'page' : 'pages'} checked &middot; the book was not changed
+          </p>
+        </div>
+        ) : (
         <div className="text-center">
           <p className="text-base font-semibold" style={{ color: 'var(--color-ink)' }}>
             Your PDF is ready
@@ -109,8 +139,35 @@ export function ResultPanel({ filename, totalPages, downloadUrl, angles, ocrEnab
             {ocrEnabled && <>{' '}&middot; searchable text embedded</>}
           </p>
         </div>
+        )}
+
+        {/* Check Book: download the report */}
+        {checkOnly && (
+          <button
+            type="button"
+            onClick={saveReport}
+            disabled={!audit}
+            className="focus-ring flex items-center justify-center gap-2 w-full px-6 py-3 text-sm font-semibold transition-all"
+            style={{
+              background: audit ? 'var(--color-primary)' : 'var(--color-border)',
+              color: audit ? '#ffffff' : 'var(--color-ink-subtle)',
+              borderRadius: 'var(--radius-lg)',
+              border: 'none',
+              cursor: audit ? 'pointer' : 'not-allowed',
+            }}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            Download report
+          </button>
+        )}
 
         {/* Download button */}
+        {!checkOnly && (
         <a
           href={downloadUrl}
           download={filename}
@@ -147,6 +204,7 @@ export function ResultPanel({ filename, totalPages, downloadUrl, angles, ocrEnab
           </svg>
           Download {filename}
         </a>
+        )}
 
         {/* OCR sidecar download buttons */}
         {hasSidecar && (
